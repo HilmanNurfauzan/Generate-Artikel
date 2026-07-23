@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+pandas
+openpyxl
+sentence-transformers
+supabase
+groq
+streamlit
+python-dotenv
+python-multipart
