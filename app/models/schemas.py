@@ -10,10 +10,11 @@ class KeywordBrief(BaseModel):
     search_intent: str
     target_audience: str
 
+
 class ArticleBase(BaseModel):
     keyword: str
     brand: str  # tetap ada, tapi selalu diisi otomatis dari config.BRAND_NAME
-    draft_content: str  
+    draft_content: str
 
 
 class ArticleCreate(ArticleBase):
@@ -30,6 +31,16 @@ class ArticleResponse(ArticleBase):
 class ArticleUpdateRequest(BaseModel):
     draft_content: Optional[str] = None
     status: Optional[str] = None
+    admin_notes: Optional[str] = None
+
+
+class RejectRequest(BaseModel):
+    admin_notes: str
+
+
+class RegenerateRequest(BaseModel):
+    """Request untuk regenerate artikel yang sudah di-reject."""
+    pass  # Tidak perlu body, admin_notes sudah tersimpan di artikel
 
 
 class UploadResponse(BaseModel):

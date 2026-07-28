@@ -4,3 +4,12 @@ __pycache__
 venv
 data
 struktur-konten-4-brand.md
+system design.md
+perbaikan-pipeline-seo-master.md
+perbaikan-rag-retrieval.md
+panduan-multi-brand.md
+implementation plan.md
+python_guidelines.md
+.vscode
+schema_update.sql
+logs/
