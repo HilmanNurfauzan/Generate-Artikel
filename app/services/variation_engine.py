@@ -20,7 +20,7 @@ import re
 from app.core.llm_client import generate_llm_completion
 from app.core.supabase_client import supabase
 from app.services.html_exporter import convert_markdown_to_html
-from app.services.markdown_linter import lint_markdown
+from app.services.markdown_linter import lint_markdown, strip_markdown_tables
 from app.services.article_generator import _normalize_heading
 from app.services.rag_retriever import retrieve_all_chunks, retrieve_context, _CTA_FILTER_REGEX
 from app.services.qa_gate import (
@@ -136,76 +136,15 @@ def plan_variation_skeletons(
 
     result: dict[int, list[str]] = {}
 
-    # ─── Degradasi & Dynamic Expansion: pool terlalu kecil (< 7 heading) ───
+    # ─── Pool terlalu kecil (< 7 heading): variasi struktural terbatas ───
     if pool_size < 7:
         logger.info(
-            f"Brand '{brand}' hanya punya {pool_size} heading di DB. "
-            f"Menggunakan Angle-Driven Dynamic Heading Expansion untuk variasi."
+            f"Brand '{brand}' hanya punya {pool_size} heading unik. "
+            f"Variasi struktural terbatas — semua variasi menggunakan "
+            f"skeleton dasar (diferensiasi via perspektif konten + konteks RAG)."
         )
-
-        # Bangun deskripsi variasi & angle per indeks
-        var_descriptions = []
         for vi in variation_indices:
-            prof = get_transform_profile(vi)
-            label = prof.get("label", "")
-            first_line = prof.get("angle", "").split("\n")[0]
-            var_descriptions.append(f"- Variasi {vi} ({label}): {first_line}")
-        var_desc_block = "\n".join(var_descriptions)
-        base_display = "\n".join(f"  - {h}" for h in base_skeleton)
-
-        system_prompt = (
-            "Kamu adalah content structure planner. Data heading referensi brand ini terbatas.\n"
-            "Tugasmu: Buatkan skeleton H2 BARU yang unik untuk setiap variasi artikel "
-            "berdasarkan SKELETON DASAR dan ANGLE masing-masing variasi.\n\n"
-            "ATURAN:\n"
-            "- Heading PERTAMA (Pendahuluan) dan TERAKHIR (Kesimpulan/Penutup) dari skeleton dasar WAJIB dipertahankan.\n"
-            "- Heading TENGAH harus DITULIS ULANG/DIREDAKSI agar mencerminkan angle variasi tersebut:\n"
-            "  * Angle praktis-tips: gunakan kata aksi, cara, tips, panduan perbaikan.\n"
-            "  * Angle analisis-teknis: gunakan kata spesifikasi, analisis komponen, parameter, mekanisme.\n"
-            "  * Angle perbandingan: gunakan kata perbandingan, sebelum vs sesudah, studi kasus.\n"
-            "  * Angle masalah-kesalahan: gunakan kata gejala, kesalahan umum, penyebab kerusakan, dampak.\n"
-            "  * Angle pemula: gunakan kata dasar, pengertian, analogi, panduan awal.\n"
-            "- Setiap variasi HARUS memiliki judul H2 yang BERBEDA dari variasi lain.\n"
-            "- Jumlah heading per variasi: 4-6 H2.\n\n"
-            "Balas HANYA dalam format JSON (tanpa markdown code block):\n"
-            "{\n"
-            '  "2": ["Heading A", "Heading B", ...],\n'
-            '  "3": ["Heading X", "Heading Y", ...]\n'
-            "}"
-        )
-
-        user_prompt = (
-            f"KEYWORD: {keyword}\n\n"
-            f"SKELETON DASAR (variasi 1):\n{base_display}\n\n"
-            f"DESKRIPSI & ANGLE UNTUK SETIAP VARIASI:\n{var_desc_block}\n\n"
-            f"Buatkan skeleton heading H2 yang unik dan selaras angle untuk setiap variasi di atas."
-        )
-
-        try:
-            raw = generate_llm_completion(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                temperature=0.6,
-                max_tokens=1500,
-            )
-            raw = re.sub(r"^```(?:json)?|```$", "", raw,
-                         flags=re.MULTILINE).strip()
-            plan = json.loads(raw)
-
-            for vi in variation_indices:
-                vi_key = str(vi)
-                if vi_key in plan and isinstance(plan[vi_key], list) and len(plan[vi_key]) >= 3:
-                    result[vi] = [h.strip() for h in plan[vi_key] if h.strip()]
-                else:
-                    result[vi] = list(base_skeleton)
-
-            logger.info(
-                f"Dynamic angle heading expansion generated for {len(result)} variations")
-        except Exception as err:
-            logger.warning(
-                f"Gagal generate dynamic heading expansion: {err}. Fallback ke skeleton dasar.")
-            for vi in variation_indices:
-                result[vi] = list(base_skeleton)
+            result[vi] = list(base_skeleton)
 
         _skeleton_plan_cache[cache_key] = result
         return result
@@ -446,6 +385,7 @@ def transform_article(
     skeleton_headings: list[str],
     context_chunks: list[str],
     forbidden_titles: list[str] | None = None,
+    cta_block: str | None = None,
 ) -> dict:
     """
     Phase 2 Transform: Mengubah base article ke angle baru.
@@ -487,11 +427,11 @@ def transform_article(
     # Build skeleton display
     skeleton_display = "\n".join(f"## {h}" for h in skeleton_headings)
 
-    # Extract CTA dari base article (paragraf terakhir)
-    cta_block = _extract_cta_from_markdown(base_markdown)
+    # Extract CTA dari base article — gunakan yang diteruskan caller jika tersedia
+    if cta_block is None:
+        cta_block = _extract_cta_from_markdown(base_markdown)
 
-    # Fase 2: Build forbidden titles block for prompt
-    title_modifier_hint = profile.get("title_modifier_hint", "")
+    # Build forbidden titles block for prompt
     forbidden_block = ""
     if forbidden_titles:
         forbidden_list = "\n".join(f"  - \"{t}\"" for t in forbidden_titles)
@@ -500,30 +440,24 @@ def transform_article(
             f"{forbidden_list}\n"
             f"Judul H1 baru HARUS BERBEDA secara signifikan dari semua judul di atas.\n"
         )
-    modifier_hint_block = ""
-    if title_modifier_hint:
-        modifier_hint_block = (
-            f"\n═══ POLA JUDUL YANG DIREKOMENDASIKAN ═══\n"
-            f"Gunakan pola modifier: \"{title_modifier_hint}\" + keyword.\n"
-        )
 
     system_prompt = f"""Kamu adalah penulis konten SEO profesional untuk brand {brand_name}.
-Tugasmu: TRANSFORMASI artikel base di bawah menjadi artikel BARU dengan angle berbeda.
+Tugasmu: TRANSFORMASI artikel base di bawah menjadi artikel BARU dengan perspektif berbeda.
 
-═══ ANGLE PENULISAN (WAJIB DIIKUTI) ═══
+═══ PERSPEKTIF KONTEN ═══
 {profile['angle']}
 
-═══ STRUKTUR HEADING (Gunakan heading di bawah sebagai acuan. Kamu BOLEH meredaksi/menyesuaikan kata pada H2 agar selaras dengan angle penulisan artikel ini) ═══
+═══ STRUKTUR HEADING (WAJIB DIGUNAKAN PERSIS — DILARANG mengubah, meredaksi, atau mengganti heading) ═══
 {skeleton_display}
 
 ═══ ATURAN PRESERVASI ═══
 1. H1 (judul) BARU wajib mengandung keyword "{primary_keyword}" PERSIS, tapi HARUS BERBEDA dari judul artikel asli.
-2. Setiap H2 WAJIB mengekspresikan angle penulisan ini (misal: angle tips -> H2 kata aksi/tips; angle masalah -> H2 gejala/kesalahan; angle teknis -> H2 analisis/spesifikasi).
+2. Heading H2 WAJIB digunakan PERSIS seperti tertulis di atas. DILARANG mengubah kata, menambah, atau mengurangi heading. Yang berubah adalah ISI KONTEN di bawah setiap heading, bukan heading itu sendiri.
 3. Keyword "{primary_keyword}" harus muncul MAKSIMAL 5 kali di seluruh artikel (termasuk H1). JANGAN melebihi 5 kali.
 4. Jika artikel asli punya paragraf CTA/info kontak di akhir: SALIN PERSIS kata per kata sebagai paragraf terakhir artikel baru. DILARANG memparafrase, meringkas, atau mengubah satu kata pun pada paragraf CTA.
 5. Fakta inti dari artikel asli BOLEH dipakai, tapi DILARANG menyalin kalimat verbatim — harus ditulis ulang dengan struktur kalimat baru yang segar. KECUALI paragraf CTA/info kontak (lihat aturan 4): itu satu-satunya bagian yang WAJIB disalin persis.
 6. Panjang artikel: 800-1200 kata.
-{forbidden_block}{modifier_hint_block}
+{forbidden_block}
 ═══ ATURAN FORMAT ═══
 - DILARANG menggunakan tabel (Markdown table / HTML table).
 - Bullet points HANYA pada section yang memang butuh list (gejala/langkah/persyaratan).
@@ -562,6 +496,9 @@ Tugasmu: TRANSFORMASI artikel base di bawah menjadi artikel BARU dengan angle be
     # Fase 1: Structural linter — fix heading duplikat/lompatan sebelum HTML
     markdown_output = lint_markdown(markdown_output)
 
+    # Strip tabel — kode menjamin, bukan prompt
+    markdown_output = strip_markdown_tables(markdown_output)
+
     # Fase 2: Validasi H1 — word-jaccard terhadap forbidden_titles
     if forbidden_titles:
         result_h1 = extract_h1(markdown_output)
@@ -575,7 +512,7 @@ Tugasmu: TRANSFORMASI artikel base di bawah menjadi artikel BARU dengan angle be
                 f"SEARCH INTENT: {search_intent}\n\n"
                 f"PERINGATAN: Judul H1 HARUS BENAR-BENAR BERBEDA dari judul berikut:\n"
                 + "\n".join(f"- \"{t}\"" for t in forbidden_titles)
-                + f"\n\nGunakan pola modifier: \"{title_modifier_hint}\" + keyword untuk membentuk judul yang unik.\n\n"
+                + f"\n\nBuat judul H1 yang unik dan mengandung keyword \"{primary_keyword}\".\n\n"
                 f"ARTIKEL BASE UNTUK DITRANSFORMASI:\n\n{base_markdown}"
             )
             retry_output = generate_llm_completion(
@@ -584,7 +521,7 @@ Tugasmu: TRANSFORMASI artikel base di bawah menjadi artikel BARU dengan angle be
                 temperature=min(profile["temperature"] + 0.1, 1.0),
                 max_tokens=TRANSFORM_MAX_TOKENS,
             )
-            retry_md = lint_markdown(_clean_markdown_output(retry_output))
+            retry_md = strip_markdown_tables(lint_markdown(_clean_markdown_output(retry_output)))
             retry_h1 = extract_h1(retry_md)
             if retry_h1 and not _is_title_too_similar(retry_h1, forbidden_titles):
                 markdown_output = retry_md
@@ -633,22 +570,43 @@ def _extract_cta_from_markdown(markdown_text: str) -> str:
     return "\n\n".join(paragraphs[start_idx:end_idx + 1])
 
 
-# Pola nomor kontak/link chat yang menandakan paragraf CTA meskipun tidak ada
-# kata kunci ajakan (mis. baris berisi nomor WhatsApp saja).
+# Regex kontak spesifik (WA, nomor HP, link chat)
 _CTA_CONTACT_REGEX = re.compile(
     r"(\+62[\s\-.]?\d|08\d{2}[\s\-.]?\d|wa\.me/|api\.whatsapp\.com|t\.me/)",
     re.IGNORECASE,
 )
 
+# Regex ajakan bertindak murni (bukan kata 'konsultasi' di kalimat informatif)
+_ACTION_CTA_REGEX = re.compile(
+    r"(hubungi|whatsapp|wa\.me|konsultasi\s+gratis|konsultasi\s+dengan|layanan\s+konsultasi"
+    r"|butuh\s+bantuan.*hubungi|chat\s+kami|silakan\s+hubungi|kontak\s+kami|reservasi|booking)",
+    re.IGNORECASE,
+)
+
 
 def _is_cta_paragraph(paragraph: str) -> bool:
-    """Cek apakah sebuah paragraf non-heading mengandung indikasi CTA/kontak."""
-    if paragraph.startswith("#"):
+    """Cek apakah sebuah paragraf non-heading merupakan paragraf CTA/kontak murni."""
+    p_stripped = paragraph.strip()
+    # Heading (#), bracket section ([...]), atau bullet list/item -> bukan CTA
+    if (
+        p_stripped.startswith("#")
+        or p_stripped.startswith("[")
+        or p_stripped.startswith("●")
+        or p_stripped.startswith("-")
+        or p_stripped.startswith("*")
+    ):
         return False
-    return bool(
-        _CTA_FILTER_REGEX.search(paragraph)
-        or _CTA_CONTACT_REGEX.search(paragraph)
-    )
+
+    # Paragraf berisi daftar list -> bukan CTA
+    if "\n●" in paragraph or "\n-" in paragraph or "\n*" in paragraph:
+        return False
+
+    # Kontak langsung (WA, nomor telepon, link chat) -> pasti CTA
+    if _CTA_CONTACT_REGEX.search(paragraph):
+        return True
+
+    # Kata kunci ajakan bertindak murni
+    return bool(_ACTION_CTA_REGEX.search(paragraph))
 
 
 def _find_cta_run(paragraphs: list[str]) -> tuple[int, int] | None:

@@ -5,7 +5,7 @@ from collections import Counter
 from app.core.supabase_client import supabase
 from app.core.llm_client import generate_llm_completion
 from app.services.html_exporter import convert_markdown_to_html
-from app.services.markdown_linter import lint_markdown
+from app.services.markdown_linter import lint_markdown, strip_markdown_tables
 from app.services.qa_gate import is_tail_truncated
 from app.services.rag_retriever import _CTA_FILTER_REGEX
 from app.services.variation_profiles import get_variation_config as _get_variation_config
@@ -202,6 +202,9 @@ def generate_article(
     # Fase 1: Structural linter — fix heading duplikat/lompatan sebelum HTML
     markdown_draft = lint_markdown(markdown_draft)
 
+    # Strip tabel — kode menjamin, bukan prompt
+    markdown_draft = strip_markdown_tables(markdown_draft)
+
     # Deteksi artikel terpotong kehabisan token (gejala: kalimat menggantung)
     truncated = is_tail_truncated(markdown_draft)
     if truncated:
@@ -252,20 +255,20 @@ def _pin_cta_headings_last(headings: list[str]) -> list[str]:
 
     Heading seperti 'Butuh Bantuan Pembuatan Visa Jepang?' adalah identitas
     struktur brand yang di artikel referensi selalu berada paling akhir.
-    Saat merge/majority-voting dari referensi yang ekstraksinya tidak lengkap,
-    heading ini bisa nyasar ke awal — fungsi ini mengunci posisinya kembali
-    tanpa menghapusnya. Deteksi memakai _CTA_FILTER_REGEX (domain-neutral,
-    berlaku semua brand).
+    Hanya ambil maksimal 1 heading CTA penutup agar tidak ada H2 penutup ganda.
     """
     non_cta_headings = [h for h in headings if not _CTA_FILTER_REGEX.search(h)]
     cta_headings = [h for h in headings if _CTA_FILTER_REGEX.search(h)]
 
-    if cta_headings and non_cta_headings and headings != non_cta_headings + cta_headings:
+    # Batasi CTA heading maksimal 1 di akhir agar tidak ada H2 penutup ganda
+    final_cta = cta_headings[:1] if cta_headings else []
+
+    if cta_headings and non_cta_headings and headings != non_cta_headings + final_cta:
         logger.info(
-            f"Heading CTA dipindahkan ke akhir skeleton: {cta_headings}"
+            f"Heading CTA dipindahkan ke akhir skeleton: {final_cta}"
         )
 
-    return non_cta_headings + cta_headings
+    return non_cta_headings + final_cta
 
 
 def _query_headings(
@@ -865,7 +868,7 @@ def _build_cta_instruction(
     """
     Membangun instruksi CTA untuk system prompt.
 
-    Jika brand punya CTA: instruksi mempertahankan gaya & elemen khas brand.
+    Jika brand punya CTA (dari reference_chunks): instruksi SALIN VERBATIM.
     Jika brand tanpa CTA: instruksi penutup informatif murni.
     """
     if not has_cta:
@@ -877,25 +880,24 @@ def _build_cta_instruction(
 
     closing_name = closing_heading or "Penutup"
 
-    # Format contoh CTA asli brand untuk ditampilkan di prompt
-    cta_examples_block = _format_cta_patterns_prompt(cta_patterns)
+    # Format CTA verbatim block
+    cta_verbatim_block = _format_cta_patterns_prompt(cta_patterns)
 
     return (
         f"ATURAN CTA (WAJIB DIPATUHI):\n"
         f"- CTA BUKAN heading H2 terpisah. CTA berada di PARAGRAF PALING AKHIR dalam section '## {closing_name}'.\n"
-        f"- Paragraf 1 di bawah '## {closing_name}' = ringkasan informatif (tanpa jualan).\n"
-        f"- Paragraf 2 (TERAKHIR) = WAJIB memuat ajakan bertindak natural.\n"
-        f"- CTA harus mengalir natural seolah penulis genuinely merekomendasikan, bukan template kaku.\n"
-        f"{cta_examples_block}"
+        f"- Paragraf awal di bawah '## {closing_name}' = ringkasan informatif (tanpa jualan).\n"
+        f"- Paragraf TERAKHIR = SALIN PERSIS teks CTA brand di bawah ini, karakter per karakter.\n"
+        f"{cta_verbatim_block}"
     )
 
 
 def _format_cta_patterns_prompt(cta_patterns: list[str]) -> str:
     """
-    Format contoh CTA asli brand ke dalam block instruksi untuk system prompt.
+    Format CTA asli brand sebagai teks VERBATIM yang WAJIB disalin persis.
 
-    Menampilkan beberapa contoh CTA brand agar LLM bisa memahami POLA:
-    nama kontak, kanal (WA/telp), gaya ajakan, dan penawaran khas.
+    Menggunakan CTA pertama dari reference_chunks sebagai sumber tunggal.
+    LLM DILARANG memparafrase — teks CTA harus identik karakter per karakter.
     """
     if not cta_patterns:
         return (
@@ -908,19 +910,18 @@ def _format_cta_patterns_prompt(cta_patterns: list[str]) -> str:
             "'[nomor telepon]'.\n"
         )
 
-    numbered = "\n".join(
-        f"    {i}. \"{p.strip()}\"" for i, p in enumerate(cta_patterns, 1)
-    )
+    # Filter baris heading (#, ##, ###) dari chunk mentah DB agar tidak bocor ke CTA
+    lines = [line.strip() for line in cta_patterns[0].split("\n") if line.strip()]
+    cta_lines = [line for line in lines if not line.startswith("#")]
+    verbatim_cta = "\n".join(cta_lines).strip() if cta_lines else cta_patterns[0].strip()
 
     return (
-        f"\n  CONTOH CTA ASLI BRAND (WAJIB PERTAHANKAN GAYA & ELEMEN KHAS):\n"
-        f"{numbered}\n"
+        f"\n  ═══ CTA ASLI BRAND (SALIN VERBATIM — jangan ubah satu kata pun) ═══\n"
+        f"  {verbatim_cta}\n"
         f"\n  INSTRUKSI CTA:\n"
-        f"  - Tulis CTA yang MENGIKUTI GAYA contoh di atas (bukan membuat gaya baru).\n"
-        f"  - WAJIB sertakan: nama brand, kanal kontak (WhatsApp/telepon/website), "
-        f"dan penawaran khas brand (contoh: konsultasi gratis, teknisi berpengalaman).\n"
-        f"  - Sesuaikan konteks CTA dengan topik artikel ini.\n"
-        f"  - JANGAN membuat CTA generik seperti 'hubungi kami untuk info lebih lanjut'.\n"
+        f"  - SALIN PERSIS teks CTA di atas sebagai paragraf PALING AKHIR artikel.\n"
+        f"  - DILARANG memparafrase, meringkas, mengubah urutan kata, atau menambah/mengurangi informasi.\n"
+        f"  - Ini satu-satunya bagian artikel yang WAJIB disalin karakter per karakter.\n"
     )
 
 

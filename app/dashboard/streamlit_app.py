@@ -733,35 +733,43 @@ with tab_ingest:
 
         if raw_bytes and st.button("🚀 Mulai Ingest", type="primary", key="start_ingest_btn", use_container_width=True):
             with st.spinner("Mengingest artikel referensi ke database..."):
-                ingest_resp = requests.post(
-                    f"{API_BASE_URL}/api/ingest/zip",
-                    files={"file": (zip_file.name, raw_bytes,
-                                    "application/zip")},
-                    params={"source": source_tag,
-                            "sync": str(sync_mode).lower()},
-                    timeout=300 if sync_mode else 30,
-                )
-
-            if ingest_resp.status_code in (200, 202):
-                data = ingest_resp.json()
-                if sync_mode:
-                    st.success(
-                        f"✅ Ingest selesai! "
-                        f"{data.get('total_pdfs', 0)} PDF → {data.get('total_chunks', 0)} chunk tersimpan"
+                try:
+                    ingest_resp = requests.post(
+                        f"{API_BASE_URL}/api/ingest/zip",
+                        files={"file": (zip_file.name, raw_bytes,
+                                        "application/zip")},
+                        params={"source": source_tag,
+                                "sync": str(sync_mode).lower()},
+                        timeout=300 if sync_mode else 30,
                     )
-                    if data.get("skipped_files"):
-                        st.warning(
-                            f"⚠️ File dilewati: {', '.join(data['skipped_files'][:5])}")
-                    if data.get("errors"):
-                        st.error("Error:\n" + "\n".join(data["errors"][:5]))
-                else:
-                    st.success(
-                        f"✅ {data.get('message', 'Ingest berjalan di background.')}\n\n"
-                        f"Brand yang diproses: {', '.join(data.get('brands_found', []))}"
+                    if ingest_resp.status_code in (200, 202):
+                        data = ingest_resp.json()
+                        if sync_mode:
+                            st.success(
+                                f"✅ Ingest selesai! "
+                                f"{data.get('total_pdfs', 0)} PDF → {data.get('total_chunks', 0)} chunk tersimpan"
+                            )
+                            if data.get("skipped_files"):
+                                st.warning(
+                                    f"⚠️ File dilewati: {', '.join(data['skipped_files'][:5])}")
+                            if data.get("errors"):
+                                st.error("Error:\n" + "\n".join(data["errors"][:5]))
+                        else:
+                            st.success(
+                                f"✅ {data.get('message', 'Ingest berjalan di background.')}\n\n"
+                                f"Brand yang diproses: {', '.join(data.get('brands_found', []))}"
+                            )
+                    else:
+                        st.error(
+                            f"Gagal: {ingest_resp.status_code} — {ingest_resp.text[:300]}")
+                except requests.exceptions.ReadTimeout:
+                    st.error(
+                        "⏱️ **Timeout (Lebih dari 5 Menit)!**\n\n"
+                        "Proses ingestion memakan waktu terlalu lama. Silakan **hilangkan centang pada 'Tunggu selesai (sync)'** "
+                        "agar proses berjalan secara background tanpa memicu timeout di Streamlit UI."
                     )
-            else:
-                st.error(
-                    f"Gagal: {ingest_resp.status_code} — {ingest_resp.text[:300]}")
+                except requests.exceptions.RequestException as req_err:
+                    st.error(f"❌ Gagal menghubungi server API: {req_err}")
 
     st.divider()
 

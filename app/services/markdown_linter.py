@@ -117,3 +117,45 @@ def lint_markdown(markdown_text: str) -> str:
         logger.info(f"Markdown linter: {fixes_applied} perbaikan diterapkan")
 
     return "\n".join(output_lines)
+
+
+def strip_markdown_tables(markdown_text: str) -> str:
+    """
+    Hapus semua Markdown table dari output secara deterministik.
+
+    Prompt hanya MENGARAHKAN LLM untuk tidak membuat tabel;
+    fungsi ini yang MENJAMIN tidak ada tabel di output final.
+    Prinsip: 'prompt untuk mengarahkan, kode untuk menjamin'.
+
+    Baris yang dikenali sebagai tabel:
+    - Baris yang dimulai dan mengandung pipe (|) — data row
+    - Baris separator tabel (|---|---|)
+
+    Args:
+        markdown_text: Konten markdown yang mungkin mengandung tabel.
+
+    Returns:
+        Markdown yang sudah bersih dari tabel.
+    """
+    if not markdown_text:
+        return markdown_text
+
+    lines = markdown_text.split("\n")
+    cleaned: list[str] = []
+    table_removed = False
+
+    for line in lines:
+        stripped = line.strip()
+        # Deteksi baris tabel Markdown: | col1 | col2 | atau |---|---|
+        if stripped.startswith("|") and "|" in stripped[1:]:
+            table_removed = True
+            continue
+        cleaned.append(line)
+
+    if table_removed:
+        logger.info("Tabel Markdown terdeteksi dan dihapus dari output")
+
+    # Bersihkan blank lines berlebih yang tersisa setelah tabel dihapus
+    result = re.sub(r"\n{3,}", "\n\n", "\n".join(cleaned))
+    return result
+

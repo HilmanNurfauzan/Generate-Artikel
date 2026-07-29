@@ -19,6 +19,8 @@ from app.services.variation_engine import (
     get_context_for_variation,
     plan_variation_skeletons,
     transform_article,
+    _extract_cta_from_markdown,
+    _enforce_cta_verbatim,
 )
 from app.core.supabase_client import supabase
 from app.services.qa_gate import evaluate_article_quality, extract_h1
@@ -164,6 +166,14 @@ def _process_keyword_group(
     brand = base_result["brand_name"]
     primary_keyword = base_result["brief"]["primary_keyword"]
 
+    # Ekstrak CTA 1x dari artikel base (sudah bersih dari heading) — sumber tunggal untuk semua variasi
+    base_cta_block = _extract_cta_from_markdown(base_result["markdown"])
+    if base_cta_block:
+        logger.info(
+            f"[group '{keyword}'] CTA base diekstrak (1x) — "
+            f"{len(base_cta_block)} karakter"
+        )
+
     prior_markdowns = _fetch_prior_sibling_markdowns(primary_keyword, brand)
     group_markdowns: list[str] = prior_markdowns + [base_result["markdown"]]
 
@@ -215,6 +225,7 @@ def _process_keyword_group(
             skeleton_headings=skeleton,
             forbidden_titles=list(group_h1_titles),
             sibling_markdowns=list(group_markdowns),
+            cta_block=base_cta_block,
         )
 
         if transformed_markdown is None:
@@ -398,6 +409,7 @@ def _process_transform_item(
     skeleton_headings: list[str],
     forbidden_titles: list[str] | None = None,
     sibling_markdowns: list[str] | None = None,
+    cta_block: str | None = None,
 ) -> str | None:
     """
     Phase 2: Transform base article ke angle baru untuk variasi.
@@ -452,6 +464,7 @@ def _process_transform_item(
             skeleton_headings=skeleton_headings,
             context_chunks=context_chunks,
             forbidden_titles=forbidden_titles,
+            cta_block=cta_block,
         )
 
         # SEO scoring
