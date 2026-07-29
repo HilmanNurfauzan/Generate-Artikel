@@ -2,7 +2,11 @@
 Route: POST /api/ingest/zip
 
 Menerima file ZIP berisi folder per brand, masing-masing folder berisi
-artikel dalam format PDF. Otomatis chunk, embed, dan ingest ke reference_chunks.
+artikel dalam format PDF. Otomatis:
+1. Memotong artikel secara Section-Aware
+2. Menyimpan chunk & vector embedding ke `reference_chunks`
+3. Menganalisis metadata struktur artikel dan menyimpannya ke `reference_structures`
+4. Menghitung & memperbarui Vektor Centroid Brand di `brand_centroids`
 
 Struktur ZIP yang diharapkan:
     brand_articles.zip
@@ -13,18 +17,20 @@ Struktur ZIP yang diharapkan:
     │   └── jual-motor-1.pdf
     └── PLN Pusertif/
         └── referensi-1.pdf
-
-Nama folder = nama brand yang akan disimpan di reference_chunks.brand
 """
 import io
+import logging
 import zipfile
 from typing import Optional
 
 from fastapi import APIRouter, File, UploadFile, HTTPException, BackgroundTasks
 from pydantic import BaseModel
 
-from app.services.pdf_extractor import extract_text_from_pdf
+from app.services.pdf_extractor import extract_text_from_pdf, extract_article_structure_metadata
 from app.services.embedder import ingest_brand_article
+from app.core.supabase_client import supabase
+
+logger = logging.getLogger("ingest_route")
 
 router = APIRouter(prefix="/api/ingest", tags=["Ingest Referensi"])
 
@@ -44,11 +50,52 @@ class IngestZipAccepted(BaseModel):
     status: str = "processing"
 
 
+def _save_reference_structure(brand: str, pdf_filename: str, article_text: str) -> str | None:
+    """
+    Mengekstrak dan menyimpan metadata struktur artikel ke tabel `reference_structures`.
+
+    Returns:
+        content_type artikel ('informasi', 'pertanyaan', 'transaksional'),
+        atau None jika ekstraksi gagal.
+    """
+    try:
+        metadata = extract_article_structure_metadata(article_text)
+
+        headings = metadata["headings"]
+        if not headings:
+            # Fallback jika PDF sangat singkat atau tanpa judul section
+            headings = ["Pendahuluan", "Informasi Utama", "Penutup"]
+
+        supabase.table("reference_structures").insert({
+            "brand": brand,
+            "title": metadata.get("title"),
+            "content_type": metadata["content_type"],
+            "headings": headings,
+            "has_cta": metadata["has_cta"],
+            "has_faq": metadata["has_faq"],
+            "faq_position": metadata["faq_position"],
+            "source_file": pdf_filename,
+        }).execute()
+
+        title_info = f" | title='{metadata.get('title', 'N/A')}'" if metadata.get(
+            "title") else ""
+        logger.info(
+            f"Struktur artikel untuk '{pdf_filename}' (brand '{brand}') berhasil disimpan."
+            f"{title_info}"
+        )
+        return metadata["content_type"]
+
+    except Exception as err:
+        logger.warning(
+            f"Gagal menyimpan reference structure untuk '{pdf_filename}': {err}")
+        return None
+
+
 def _process_zip(zip_bytes: bytes, source: str = "external_reference") -> IngestZipResult:
     """
-    Proses ZIP di background:
-    - Iterasi folder di ZIP → nama folder = brand
-    - Untuk setiap PDF → ekstrak teks → chunk → embed → ingest
+    Worker penanganan ZIP di background:
+    Iterasi folder di ZIP -> nama folder = brand.
+    Untuk setiap PDF -> ekstrak teks -> simpan struktur -> chunk & embed -> ingest.
     """
     result = IngestZipResult(
         total_pdfs=0,
@@ -58,56 +105,70 @@ def _process_zip(zip_bytes: bytes, source: str = "external_reference") -> Ingest
         errors=[],
     )
 
-    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-        all_names = zf.namelist()
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            all_names = zf.namelist()
 
-        # Kelompokkan file per folder (brand)
-        brand_files: dict[str, list[str]] = {}
-        for name in all_names:
-            # Skip entri direktori dan file tersembunyi
-            if name.endswith("/") or "/." in name or name.startswith("__MACOSX"):
-                continue
-            if not name.lower().endswith(".pdf"):
-                result.skipped_files.append(name)
-                continue
+            # Kelompokkan file PDF berdasarkan folder Brand
+            brand_files: dict[str, list[str]] = {}
+            for name in all_names:
+                if name.endswith("/") or "/." in name or name.startswith("__MACOSX"):
+                    continue
+                if not name.lower().endswith(".pdf"):
+                    result.skipped_files.append(name)
+                    continue
 
-            parts = name.split("/")
-            if len(parts) < 2:
-                # PDF di root ZIP tanpa folder brand → skip
-                result.skipped_files.append(name)
-                continue
+                parts = name.split("/")
+                if len(parts) < 2:
+                    result.skipped_files.append(name)
+                    continue
 
-            brand_folder = parts[0].strip()
-            if brand_folder not in brand_files:
-                brand_files[brand_folder] = []
-            brand_files[brand_folder].append(name)
+                brand_folder = parts[0].strip()
+                if brand_folder not in brand_files:
+                    brand_files[brand_folder] = []
+                brand_files[brand_folder].append(name)
 
-        # Proses setiap brand
-        for brand, pdf_paths in brand_files.items():
-            brand_chunks = 0
-            for pdf_path in pdf_paths:
-                try:
-                    pdf_bytes = zf.read(pdf_path)
-                    text = extract_text_from_pdf(pdf_bytes)
+            # Proses setiap brand
+            for brand, pdf_paths in brand_files.items():
+                brand_chunks = 0
+                for pdf_path in pdf_paths:
+                    try:
+                        pdf_bytes = zf.read(pdf_path)
+                        text = extract_text_from_pdf(pdf_bytes)
 
-                    if not text or len(text.strip()) < 100:
-                        result.skipped_files.append(pdf_path)
-                        continue
+                        if not text or len(text.strip()) < 100:
+                            result.skipped_files.append(pdf_path)
+                            continue
 
-                    n_chunks = ingest_brand_article(
-                        brand=brand,
-                        article_text=text,
-                        source=source,
-                    )
-                    brand_chunks += n_chunks
-                    result.total_pdfs += 1
+                        # 1. Simpan Metadata Struktur Artikel (H2, CTA, FAQ, Intent)
+                        pdf_filename = pdf_path.split("/")[-1]
+                        article_content_type = _save_reference_structure(
+                            brand, pdf_filename, text)
 
-                except Exception as e:
-                    result.errors.append(f"{pdf_path}: {str(e)[:200]}")
+                        # 2. Ingest Chunk & Embeddings + Update Brand Centroid
+                        # content_type diteruskan agar RAG bisa memfilter berdasarkan jenis konten
+                        n_chunks = ingest_brand_article(
+                            brand=brand,
+                            article_text=text,
+                            source=source,
+                            content_type=article_content_type,
+                        )
+                        brand_chunks += n_chunks
+                        result.total_pdfs += 1
 
-            if brand_chunks > 0:
-                result.brands_processed.append(brand)
-                result.total_chunks += brand_chunks
+                    except Exception as err:
+                        logger.error(
+                            f"Error memproses file '{pdf_path}': {err}")
+                        result.errors.append(f"{pdf_path}: {str(err)[:200]}")
+
+                if brand_chunks > 0:
+                    result.brands_processed.append(brand)
+                    result.total_chunks += brand_chunks
+
+    except Exception as zip_err:
+        logger.critical(
+            f"File ZIP tidak dapat diproses atau terenkripsi: {zip_err}")
+        result.errors.append(f"Fatal ZIP error: {str(zip_err)}")
 
     return result
 
@@ -118,29 +179,18 @@ def _process_zip(zip_bytes: bytes, source: str = "external_reference") -> Ingest
 )
 async def ingest_zip(
     background_tasks: BackgroundTasks,
-    file: UploadFile = File(..., description="File ZIP berisi folder per brand, masing-masing berisi artikel PDF"),
+    file: UploadFile = File(...,
+                            description="File ZIP berisi folder per brand"),
     source: Optional[str] = "external_reference",
     sync: Optional[bool] = False,
 ):
-    """
-    Upload ZIP yang berstruktur:
-    ```
-    brand_articles.zip
-    ├── Eseslo/
-    │   └── artikel.pdf
-    └── 26 Motor Bogor/
-        └── artikel.pdf
-    ```
-
-    - **sync=false** (default): proses di background, response langsung 202
-    - **sync=true**: tunggu sampai selesai, response berisi hasil lengkap
-    """
+    """Endpoint upload ZIP artikel referensi per brand."""
     if not file.filename.endswith(".zip"):
-        raise HTTPException(status_code=400, detail="File harus berformat .zip")
+        raise HTTPException(
+            status_code=400, detail="File harus berformat .zip")
 
     zip_bytes = await file.read()
 
-    # Validasi ZIP dan preview brands
     try:
         with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
             all_names = zf.namelist()
@@ -158,7 +208,8 @@ async def ingest_zip(
                 and not name.startswith("__MACOSX")
             ]
     except zipfile.BadZipFile:
-        raise HTTPException(status_code=400, detail="File tidak valid atau rusak")
+        raise HTTPException(
+            status_code=400, detail="File ZIP tidak valid atau rusak")
 
     if not pdfs_found:
         raise HTTPException(
@@ -167,18 +218,16 @@ async def ingest_zip(
         )
 
     if sync:
-        # Mode sinkron: proses langsung dan return hasil
         result = _process_zip(zip_bytes, source=source)
         return {
             "status": "completed",
             **result.model_dump(),
         }
 
-    # Mode async: proses di background
     background_tasks.add_task(_process_zip, zip_bytes, source)
 
     return IngestZipAccepted(
-        message=f"ZIP diterima. {len(pdfs_found)} PDF dari {len(brands_found)} brand sedang diproses di background.",
+        message=f"ZIP diterima. {len(pdfs_found)} PDF dari {len(brands_found)} brand sedang diproses.",
         total_pdfs_found=len(pdfs_found),
         brands_found=brands_found,
     )
@@ -186,23 +235,20 @@ async def ingest_zip(
 
 @router.get(
     "/brands",
-    summary="List brand yang sudah memiliki reference_chunks",
+    summary="List brand yang sudah memiliki reference_chunks & centroids",
 )
 def list_ingested_brands():
     """Tampilkan daftar brand yang sudah diingest beserta jumlah chunk-nya."""
-    from app.core.supabase_client import supabase
+    try:
+        result = supabase.table("brand_centroids").select(
+            "brand, total_chunks, updated_at").execute()
+        if result.data:
+            return result.data
+    except Exception as err:
+        logger.warning(f"Gagal mengambil brand_centroids: {err}")
 
-    result = supabase.rpc("count_chunks_per_brand").execute()
-
-    if not result.data:
-        # Fallback: query manual
-        res = (
-            supabase.table("reference_chunks")
-            .select("brand")
-            .execute()
-        )
-        from collections import Counter
-        counts = Counter(row["brand"] for row in res.data)
-        return [{"brand": b, "chunk_count": c} for b, c in counts.most_common()]
-
-    return result.data
+    # Fallback jika brand_centroids belum terisi
+    res = supabase.table("reference_chunks").select("brand").execute()
+    from collections import Counter
+    counts = Counter(row["brand"] for row in res.data)
+    return [{"brand": b, "total_chunks": c} for b, c in counts.most_common()]

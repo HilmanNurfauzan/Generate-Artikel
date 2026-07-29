@@ -1,9 +1,6 @@
 import json
 import re
-from groq import Groq
-from app.core.config import GROQ_API_KEY
-
-client = Groq(api_key=GROQ_API_KEY)
+from app.core.llm_client import generate_llm_completion
 
 
 def generate_brief(keyword_seo: str, brand_name: str, brand_context: str) -> dict:
@@ -32,17 +29,14 @@ pembuka/penutup, dengan struktur persis:
   "target_audience": "..."
 }}"""
 
-    response = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+    user_prompt = f"Keyword SEO: {keyword_seo}"
+
+    raw = generate_llm_completion(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
         temperature=0.3,
         max_tokens=500,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": f"Keyword SEO: {keyword_seo}"},
-        ],
     )
-
-    raw = response.choices[0].message.content.strip()
     # strip markdown code block kalau LLM tetap membungkusnya
     raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.MULTILINE).strip()
 

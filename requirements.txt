@@ -8,3 +8,5 @@ groq
 streamlit
 python-dotenv
 python-multipart
+pdfplumber
+markdown
