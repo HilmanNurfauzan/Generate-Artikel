@@ -12,4 +12,11 @@ implementation plan.md
 python_guidelines.md
 .vscode
 schema_update.sql
+implementation_plan_authorization_ai_platform.md
+AI_SYSTEM_DESIGN_REVIEW.md
+ARCHITECTURE_AUDIT_REPORT.md
+schema_auth.sql
+schema_migration_ssot.sql
+docs
+tests
 logs/
